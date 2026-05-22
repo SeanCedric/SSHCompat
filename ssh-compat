@@ -1,0 +1,439 @@
+#!/usr/bin/env bash
+
+set -u
+
+SCRIPT_PATH="${BASH_SOURCE[0]}"
+
+cleanup_paths=()
+
+if [[ ( -t 1 || -t 2 ) && -z "${NO_COLOR:-}" ]]; then
+  COLOR_RESET=$'\033[0m'
+  COLOR_BOLD=$'\033[1m'
+  COLOR_BLUE=$'\033[34m'
+  COLOR_GREEN=$'\033[32m'
+else
+  COLOR_RESET=""
+  COLOR_BOLD=""
+  COLOR_BLUE=""
+  COLOR_GREEN=""
+fi
+
+show_help() {
+  printf '%bUsage%b\n' "$COLOR_BOLD" "$COLOR_RESET"
+  printf '  ssh-compat [ssh options] destination [command]\n\n'
+  printf '%bWhat it does%b\n' "$COLOR_BOLD" "$COLOR_RESET"
+  printf '  - runs normal ssh first\n'
+  printf '  - retries old key exchange or host key negotiation automatically\n'
+  printf '  - can save the working fix to ~/.ssh/config\n\n'
+  printf '%bExamples%b\n' "$COLOR_BOLD" "$COLOR_RESET"
+  printf '  %bssh%b user@legacy-host\n' "$COLOR_BLUE" "$COLOR_RESET"
+  printf '  %bssh-compat%b user@legacy-host\n' "$COLOR_BLUE" "$COLOR_RESET"
+  printf '  %bssh-compat%b -p 2222 user@legacy-host\n\n' "$COLOR_BLUE" "$COLOR_RESET"
+  printf 'Normal ssh remains unchanged.\n'
+}
+
+print_retry_banner() {
+  local reason="$1"
+  printf '\n%b[ssh-compat]%b %s\n\n' \
+    "$COLOR_BLUE" \
+    "$COLOR_RESET" \
+    "$reason" >&2
+}
+
+print_saved_message() {
+  local host="$1"
+  printf '%b[ssh-compat]%b Saved compatibility settings for %s.\n' "$COLOR_GREEN" "$COLOR_RESET" "$host" >&2
+}
+
+describe_retry_reason() {
+  local previous_kex="${1:-}"
+  local previous_hostkey="${2:-}"
+  local current_kex="${3:-}"
+  local current_hostkey="${4:-}"
+
+  if [[ "$current_hostkey" != "$previous_hostkey" && -n "$current_hostkey" ]]; then
+    printf 'trying older hostkey...'
+    return 0
+  fi
+
+  printf 'trying older kex...'
+}
+
+cleanup() {
+  local path
+  for path in "${cleanup_paths[@]-}"; do
+    [[ -e "$path" ]] && rm -f "$path"
+  done
+}
+
+trap cleanup EXIT
+
+append_unique_csv() {
+  local existing="${1:-}"
+  local incoming="${2:-}"
+  local item
+  local -a items=()
+  local seen=",${existing},"
+
+  IFS=',' read -r -a items <<< "$incoming"
+  for item in "${items[@]-}"; do
+    item="${item//[[:space:]]/}"
+    [[ -z "$item" ]] && continue
+    if [[ "$seen" != *",$item,"* ]]; then
+      if [[ -n "$existing" ]]; then
+        existing+=",${item}"
+      else
+        existing="${item}"
+      fi
+      seen=",${existing},"
+    fi
+  done
+
+  printf '%s' "$existing"
+}
+
+find_real_ssh() {
+  if [[ -n "${SSH_COMPAT_REAL_SSH:-}" ]]; then
+    printf '%s\n' "$SSH_COMPAT_REAL_SSH"
+    return 0
+  fi
+
+  if [[ -x /usr/bin/ssh && /usr/bin/ssh != "$SCRIPT_PATH" ]]; then
+    printf '/usr/bin/ssh\n'
+    return 0
+  fi
+
+  local candidate
+  while IFS= read -r candidate; do
+    [[ -z "$candidate" ]] && continue
+    [[ "$candidate" == "$SCRIPT_PATH" ]] && continue
+    if [[ -x "$candidate" ]]; then
+      printf '%s\n' "$candidate"
+      return 0
+    fi
+  done < <(which -a ssh 2>/dev/null)
+
+  return 1
+}
+
+extract_target_host() {
+  local args=("$@")
+  local idx=0
+  local arg
+  local target=""
+  local expect_value=0
+
+  while (( idx < ${#args[@]} )); do
+    arg="${args[$idx]}"
+
+    if (( expect_value )); then
+      expect_value=0
+      ((idx++))
+      continue
+    fi
+
+    case "$arg" in
+      --)
+        ((idx++))
+        if (( idx < ${#args[@]} )); then
+          target="${args[$idx]}"
+        fi
+        break
+        ;;
+      -[46AaCfGgKkMNnqsTtVvXxYy]*)
+        ((idx++))
+        continue
+        ;;
+      -[BbcDEeFIiJLlmoOpQRSwW])
+        expect_value=1
+        ((idx++))
+        continue
+        ;;
+      -[BbcDEeFIiJLlmoOpQRSwW]?*)
+        ((idx++))
+        continue
+        ;;
+      -*)
+        ((idx++))
+        continue
+        ;;
+      *)
+        target="$arg"
+        break
+        ;;
+    esac
+  done
+
+  [[ -z "$target" ]] && return 1
+
+  target="${target##*@}"
+  if [[ "$target" =~ ^\[(.*)\]$ ]]; then
+    target="${BASH_REMATCH[1]}"
+  fi
+
+  printf '%s\n' "$target"
+}
+
+parse_negotiation_errors() {
+  local stderr_file="$1"
+  local line
+  local offer
+  local kex=""
+  local hostkey=""
+
+  while IFS= read -r line; do
+    [[ "$line" != *"Their offer:"* ]] && continue
+    [[ "$line" =~ Their\ offer:[[:space:]]*(.+)$ ]] || continue
+    offer="${BASH_REMATCH[1]}"
+    offer="${offer//[[:space:]]/}"
+
+    case "$line" in
+      *"no matching key exchange method found"*)
+        kex="$(append_unique_csv "$kex" "$offer")"
+        ;;
+      *"no matching host key type found"*|*"no matching host key algorithm found"*)
+        hostkey="$(append_unique_csv "$hostkey" "$offer")"
+        ;;
+    esac
+  done < "$stderr_file"
+
+  printf '%s\n%s\n' "$kex" "$hostkey"
+}
+
+merge_algorithms_from_stderr() {
+  local stderr_file="$1"
+  local current_kex="${2:-}"
+  local current_hostkey="${3:-}"
+  local parsed_output
+  local parsed_kex
+  local parsed_hostkey
+
+  parsed_output="$(parse_negotiation_errors "$stderr_file")"
+  parsed_kex="$(printf '%s\n' "$parsed_output" | sed -n '1p')"
+  parsed_hostkey="$(printf '%s\n' "$parsed_output" | sed -n '2p')"
+
+  current_kex="$(append_unique_csv "$current_kex" "$parsed_kex")"
+  current_hostkey="$(append_unique_csv "$current_hostkey" "$parsed_hostkey")"
+
+  printf '%s\n%s\n' "$current_kex" "$current_hostkey"
+}
+
+run_ssh() {
+  local stderr_file="$1"
+  local stderr_pipe
+  local tee_pid
+  local status
+  shift
+
+  stderr_pipe="$(mktemp -u)"
+  mkfifo "$stderr_pipe"
+  cleanup_paths+=("$stderr_pipe")
+
+  tee "$stderr_file" < "$stderr_pipe" >&2 &
+  tee_pid=$!
+
+  "$REAL_SSH" "$@" 2> "$stderr_pipe"
+  status=$?
+
+  wait "$tee_pid"
+  rm -f "$stderr_pipe"
+
+  return "$status"
+}
+
+ensure_ssh_config() {
+  local ssh_dir="$HOME/.ssh"
+  local config_file="$ssh_dir/config"
+
+  mkdir -p "$ssh_dir"
+  chmod 700 "$ssh_dir" 2>/dev/null || true
+
+  if [[ ! -f "$config_file" ]]; then
+    : > "$config_file"
+  fi
+
+  chmod 600 "$config_file" 2>/dev/null || true
+  printf '%s\n' "$config_file"
+}
+
+update_ssh_config() {
+  local host="$1"
+  local kex="$2"
+  local hostkey="$3"
+  local config_file
+  local tmp_file
+
+  config_file="$(ensure_ssh_config)"
+  tmp_file="$(mktemp)"
+  cleanup_paths+=("$tmp_file")
+
+  if awk -v target="$host" '
+    /^[[:space:]]*Host[[:space:]]+/ {
+      line = $0
+      sub(/^[[:space:]]*Host[[:space:]]+/, "", line)
+      n = split(line, parts, /[[:space:]]+/)
+      for (i = 1; i <= n; i++) {
+        if (parts[i] == target) {
+          found = 1
+          exit
+        }
+      }
+    }
+    END { exit(found ? 0 : 1) }
+  ' "$config_file"; then
+    awk -v target="$host" -v kex="$kex" -v hostkey="$hostkey" '
+      function host_matches(line,    i, n, parts) {
+        sub(/^[[:space:]]*Host[[:space:]]+/, "", line)
+        n = split(line, parts, /[[:space:]]+/)
+        for (i = 1; i <= n; i++) {
+          if (parts[i] == target) {
+            return 1
+          }
+        }
+        return 0
+      }
+
+      function emit_algorithms() {
+        if (!in_target) {
+          return
+        }
+        if (kex != "") {
+          print "    KexAlgorithms +" kex
+        }
+        if (hostkey != "") {
+          print "    HostKeyAlgorithms +" hostkey
+        }
+      }
+
+      /^[[:space:]]*Host[[:space:]]+/ {
+        emit_algorithms()
+        print
+        in_target = host_matches($0)
+        next
+      }
+
+      {
+        if (in_target && $0 ~ /^[[:space:]]*(KexAlgorithms|HostKeyAlgorithms)[[:space:]]+/) {
+          next
+        }
+        print
+      }
+
+      END {
+        emit_algorithms()
+      }
+    ' "$config_file" > "$tmp_file"
+  else
+    cat "$config_file" > "$tmp_file"
+    if [[ -s "$tmp_file" ]]; then
+      printf '\n' >> "$tmp_file"
+    fi
+    {
+      printf 'Host %s\n' "$host"
+      [[ -n "$kex" ]] && printf '    KexAlgorithms +%s\n' "$kex"
+      [[ -n "$hostkey" ]] && printf '    HostKeyAlgorithms +%s\n' "$hostkey"
+    } >> "$tmp_file"
+  fi
+
+  mv "$tmp_file" "$config_file"
+}
+
+prompt_to_persist() {
+  local host="$1"
+  local kex="$2"
+  local hostkey="$3"
+  local reply
+
+  [[ -t 0 && -t 1 ]] || return 0
+  [[ -n "$host" ]] || return 0
+  [[ -n "$kex$hostkey" ]] || return 0
+
+  printf '\n%b[ssh-compat]%b save this fix for %s in ~/.ssh/config? %b[y/N]%b ' \
+    "$COLOR_GREEN" \
+    "$COLOR_RESET" \
+    "$host" \
+    "$COLOR_BLUE" \
+    "$COLOR_RESET" > /dev/tty
+  if ! IFS= read -r reply < /dev/tty; then
+    return 0
+  fi
+
+  case "$reply" in
+    [Yy]|[Yy][Ee][Ss])
+      update_ssh_config "$host" "$kex" "$hostkey"
+      print_saved_message "$host"
+      ;;
+  esac
+}
+
+REAL_SSH="$(find_real_ssh)" || {
+  printf 'Unable to locate the real ssh binary.\n' >&2
+  exit 127
+}
+
+if [[ "${1:-}" == "--help" || "${1:-}" == "-h" ]]; then
+  show_help
+  exit 0
+fi
+
+first_stderr="$(mktemp)"
+cleanup_paths+=("$first_stderr")
+
+run_ssh "$first_stderr" "$@"
+first_status=$?
+
+if [[ "$first_status" -eq 0 ]]; then
+  exit 0
+fi
+
+parsed_output="$(merge_algorithms_from_stderr "$first_stderr" "" "")"
+kex_algorithms="$(printf '%s\n' "$parsed_output" | sed -n '1p')"
+hostkey_algorithms="$(printf '%s\n' "$parsed_output" | sed -n '2p')"
+
+if [[ -z "$kex_algorithms$hostkey_algorithms" ]]; then
+  exit "$first_status"
+fi
+
+attempt=1
+max_attempts=3
+last_status="$first_status"
+target_host=""
+previous_kex_algorithms=""
+previous_hostkey_algorithms=""
+
+while (( attempt <= max_attempts )); do
+  retry_args=()
+  [[ -n "$kex_algorithms" ]] && retry_args+=("-oKexAlgorithms=+${kex_algorithms}")
+  [[ -n "$hostkey_algorithms" ]] && retry_args+=("-oHostKeyAlgorithms=+${hostkey_algorithms}")
+
+  retry_reason="$(describe_retry_reason "$previous_kex_algorithms" "$previous_hostkey_algorithms" "$kex_algorithms" "$hostkey_algorithms")"
+  print_retry_banner "$retry_reason"
+
+  retry_stderr="$(mktemp)"
+  cleanup_paths+=("$retry_stderr")
+
+  run_ssh "$retry_stderr" "${retry_args[@]}" "$@"
+  last_status=$?
+
+  if [[ "$last_status" -eq 0 ]]; then
+    target_host="$(extract_target_host "$@" || true)"
+    prompt_to_persist "${target_host:-}" "$kex_algorithms" "$hostkey_algorithms"
+    exit 0
+  fi
+
+  parsed_output="$(merge_algorithms_from_stderr "$retry_stderr" "$kex_algorithms" "$hostkey_algorithms")"
+  next_kex_algorithms="$(printf '%s\n' "$parsed_output" | sed -n '1p')"
+  next_hostkey_algorithms="$(printf '%s\n' "$parsed_output" | sed -n '2p')"
+
+  if [[ "$next_kex_algorithms" == "$kex_algorithms" && "$next_hostkey_algorithms" == "$hostkey_algorithms" ]]; then
+    break
+  fi
+
+  previous_kex_algorithms="$kex_algorithms"
+  previous_hostkey_algorithms="$hostkey_algorithms"
+  kex_algorithms="$next_kex_algorithms"
+  hostkey_algorithms="$next_hostkey_algorithms"
+  ((attempt++))
+done
+
+exit "$last_status"
