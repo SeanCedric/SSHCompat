@@ -2,7 +2,9 @@
 
 Retry legacy SSH servers without replacing normal `ssh`.
 
-Created by Sean Baart.
+Created by SeanCedric.
+
+Repo: [SeanCedric/SSHCompat](https://github.com/SeanCedric/SSHCompat)
 
 ## Install
 
